@@ -323,13 +323,14 @@ def _finalize_session(session: dict | None, end_reason: str = "tui_close") -> No
 
 def _shutdown_sessions() -> None:
     for session in list(_sessions.values()):
-        _finalize_session(session, end_reason="tui_shutdown")
         try:
             worker = session.get("slash_worker")
             if worker:
                 worker.close()
+                session["slash_worker"] = None
         except Exception:
             pass
+        _finalize_session(session, end_reason="tui_shutdown")
 
 
 atexit.register(_shutdown_sessions)

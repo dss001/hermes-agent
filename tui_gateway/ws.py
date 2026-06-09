@@ -166,11 +166,36 @@ async def handle_ws(ws: Any) -> None:
     finally:
         transport.close()
 
-        # Detach the transport from any sessions it owned so later emits
-        # fall back to stdio instead of crashing into a closed socket.
-        for _, sess in list(server._sessions.items()):
+        # Close sessions owned by this WebSocket.  The dashboard sidebar creates
+        # a session (and a slash-worker subprocess) per browser connection; if
+        # we only detach the transport, closed tabs leave workers running under
+        # the dashboard service.
+        for sid, sess in list(server._sessions.items()):
             if sess.get("transport") is transport:
-                sess["transport"] = server._stdio_transport
+                server._sessions.pop(sid, None)
+                try:
+                    worker = sess.get("slash_worker")
+                    if worker:
+                        worker.close()
+                        sess["slash_worker"] = None
+                except Exception:
+                    pass
+                try:
+                    server._finalize_session(sess, end_reason="ws_disconnect")
+                except Exception:
+                    pass
+                try:
+                    from tools.approval import unregister_gateway_notify
+
+                    unregister_gateway_notify(sess["session_key"])
+                except Exception:
+                    pass
+                try:
+                    agent = sess.get("agent")
+                    if agent and hasattr(agent, "close"):
+                        agent.close()
+                except Exception:
+                    pass
 
         try:
             await ws.close()

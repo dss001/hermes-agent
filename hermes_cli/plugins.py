@@ -280,6 +280,24 @@ class LoadedPlugin:
     error: Optional[str] = None
 
 
+def _manifest_config_aliases(manifest: PluginManifest) -> set[str]:
+    """Return config keys that should refer to *manifest*.
+
+    Most plugins use either their path-derived key or legacy manifest name.
+    Bundled platform plugins are displayed and toggled as ``platforms/<dir>``
+    by ``hermes plugins list/disable``, while their manifests historically use
+    names like ``discord-platform``.  Accept the display key too so the CLI's
+    disabled list is actually enforced by the runtime loader.
+    """
+    aliases = {manifest.key or manifest.name, manifest.name}
+    if manifest.kind == "platform" and manifest.path:
+        try:
+            aliases.add(f"platforms/{Path(manifest.path).name}")
+        except Exception:
+            pass
+    return aliases
+
+
 # ---------------------------------------------------------------------------
 # PluginContext  – handed to each plugin's ``register()`` function
 # ---------------------------------------------------------------------------
@@ -991,10 +1009,11 @@ class PluginManager:
             winners[manifest.key or manifest.name] = manifest
         for manifest in winners.values():
             lookup_key = manifest.key or manifest.name
+            config_aliases = _manifest_config_aliases(manifest)
 
             # Explicit disable always wins (matches on key or on legacy
             # bare name for back-compat with existing user configs).
-            if lookup_key in disabled or manifest.name in disabled:
+            if disabled.intersection(config_aliases):
                 loaded = LoadedPlugin(manifest=manifest, enabled=False)
                 loaded.error = "disabled via config"
                 self._plugins[lookup_key] = loaded
@@ -1049,7 +1068,7 @@ class PluginManager:
             # so existing configs keep working.
             is_enabled = (
                 enabled is not None
-                and (lookup_key in enabled or manifest.name in enabled)
+                and bool(enabled.intersection(config_aliases))
             )
             if not is_enabled:
                 loaded = LoadedPlugin(manifest=manifest, enabled=False)

@@ -191,6 +191,46 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
         if agent._interrupt_requested:
             raise InterruptedError("Agent interrupted before Codex stream retry")
         collected_output_items: list = []
+
+        def _recover_from_collected_stream(reason: str):
+            if collected_output_items:
+                logger.warning(
+                    "Codex stream: recovered final response from %d collected "
+                    "output items after %s. %s",
+                    len(collected_output_items),
+                    reason,
+                    agent._client_log_context(),
+                )
+                return SimpleNamespace(
+                    output=list(collected_output_items),
+                    output_text="".join(agent._codex_streamed_text_parts),
+                    status="completed",
+                    model=api_kwargs.get("model"),
+                    usage=None,
+                )
+            if agent._codex_streamed_text_parts and not has_tool_calls:
+                assembled = "".join(agent._codex_streamed_text_parts)
+                logger.warning(
+                    "Codex stream: synthesized final response from %d text "
+                    "deltas after %s. %s",
+                    len(agent._codex_streamed_text_parts),
+                    reason,
+                    agent._client_log_context(),
+                )
+                return SimpleNamespace(
+                    output=[SimpleNamespace(
+                        type="message",
+                        role="assistant",
+                        status="completed",
+                        content=[SimpleNamespace(type="output_text", text=assembled)],
+                    )],
+                    output_text=assembled,
+                    status="completed",
+                    model=api_kwargs.get("model"),
+                    usage=None,
+                )
+            return None
+
         try:
             with active_client.responses.stream(**api_kwargs) as stream:
                 for event in stream:
@@ -245,25 +285,19 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                 # but get_final_response() can return an empty output list.
                 # Backfill from collected items or synthesize from deltas.
                 _out = getattr(final_response, "output", None)
-                if isinstance(_out, list) and not _out:
-                    if collected_output_items:
-                        final_response.output = list(collected_output_items)
-                        logger.debug(
-                            "Codex stream: backfilled %d output items from stream events",
-                            len(collected_output_items),
-                        )
-                    elif agent._codex_streamed_text_parts and not has_tool_calls:
-                        assembled = "".join(agent._codex_streamed_text_parts)
-                        final_response.output = [SimpleNamespace(
-                            type="message",
-                            role="assistant",
-                            status="completed",
-                            content=[SimpleNamespace(type="output_text", text=assembled)],
-                        )]
-                        logger.debug(
-                            "Codex stream: synthesized output from %d text deltas (%d chars)",
-                            len(agent._codex_streamed_text_parts), len(assembled),
-                        )
+                if _out is None or (isinstance(_out, list) and not _out):
+                    recovered = _recover_from_collected_stream(
+                        "empty final response output"
+                    )
+                    if recovered is not None:
+                        final_response.output = recovered.output
+                        if getattr(final_response, "output_text", None) in {None, ""}:
+                            try:
+                                final_response.output_text = recovered.output_text
+                            except AttributeError:
+                                # OpenAI SDK ParsedResponse exposes output_text
+                                # as a read-only computed property.
+                                pass
                 return final_response
         except (_httpx.RemoteProtocolError, _httpx.ReadTimeout, _httpx.ConnectError, ConnectionError) as exc:
             if attempt < max_stream_retries:
@@ -281,6 +315,15 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                 exc,
             )
             return agent._run_codex_create_stream_fallback(api_kwargs, client=active_client)
+        except TypeError as exc:
+            err_text = str(exc)
+            if "'NoneType' object is not iterable" in err_text:
+                recovered = _recover_from_collected_stream(
+                    "SDK parsed response.output=None"
+                )
+                if recovered is not None:
+                    return recovered
+            raise
         except RuntimeError as exc:
             err_text = str(exc)
             missing_completed = "response.completed" in err_text

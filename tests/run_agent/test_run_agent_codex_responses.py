@@ -481,6 +481,94 @@ def test_run_codex_stream_fallback_parses_create_stream_events(monkeypatch):
     assert response.output[0].content[0].text == "streamed create ok"
 
 
+def test_run_codex_stream_recovers_when_sdk_parses_final_output_none(monkeypatch):
+    """ChatGPT Codex can stream valid items, then send a terminal response
+    frame whose output is null. The OpenAI SDK raises TypeError before
+    get_final_response(); Hermes should recover from already-collected items."""
+    agent = _build_agent(monkeypatch)
+
+    class _OutputNoneCrashStream:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def __iter__(self):
+            yield SimpleNamespace(type="response.created")
+            yield SimpleNamespace(
+                type="response.output_text.delta",
+                delta="streamed ",
+            )
+            yield SimpleNamespace(
+                type="response.output_item.done",
+                item=SimpleNamespace(
+                    type="message",
+                    content=[SimpleNamespace(type="output_text", text="streamed ok")],
+                ),
+            )
+            raise TypeError("'NoneType' object is not iterable")
+
+        def get_final_response(self):
+            raise AssertionError("SDK crash should prevent get_final_response")
+
+    agent.client = SimpleNamespace(
+        responses=SimpleNamespace(stream=lambda **kwargs: _OutputNoneCrashStream())
+    )
+
+    response = agent._run_codex_stream(_codex_request_kwargs())
+
+    assert response.status == "completed"
+    assert response.output[0].content[0].text == "streamed ok"
+    assert response.output_text == "streamed "
+
+
+def test_run_codex_stream_recovers_with_read_only_output_text(monkeypatch):
+    """OpenAI SDK ParsedResponse exposes output_text as read-only."""
+    agent = _build_agent(monkeypatch)
+
+    class _ReadOnlyFinalResponse:
+        def __init__(self):
+            self.output = []
+            self.status = "completed"
+            self.model = "gpt-5-codex"
+            self.usage = None
+
+        @property
+        def output_text(self):
+            return ""
+
+    class _EmptyFinalStream:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def __iter__(self):
+            yield SimpleNamespace(type="response.created")
+            yield SimpleNamespace(type="response.output_text.delta", delta="streamed ")
+            yield SimpleNamespace(
+                type="response.output_item.done",
+                item=SimpleNamespace(
+                    type="message",
+                    content=[SimpleNamespace(type="output_text", text="streamed ok")],
+                ),
+            )
+
+        def get_final_response(self):
+            return _ReadOnlyFinalResponse()
+
+    agent.client = SimpleNamespace(
+        responses=SimpleNamespace(stream=lambda **kwargs: _EmptyFinalStream())
+    )
+
+    response = agent._run_codex_stream(_codex_request_kwargs())
+
+    assert response.status == "completed"
+    assert response.output[0].content[0].text == "streamed ok"
+
+
 def test_run_conversation_codex_plain_text(monkeypatch):
     agent = _build_agent(monkeypatch)
     monkeypatch.setattr(agent, "_interruptible_api_call", lambda api_kwargs: _codex_message_response("OK"))
