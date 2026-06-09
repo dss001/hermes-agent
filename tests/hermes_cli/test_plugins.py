@@ -104,6 +104,40 @@ class TestPluginDiscovery:
         assert "hello_plugin" in mgr._plugins
         assert mgr._plugins["hello_plugin"].enabled
 
+    def test_bundled_platform_disabled_by_display_key(self, tmp_path, monkeypatch):
+        """The CLI displays bundled platform plugins as platforms/<dir>."""
+        hermes_home = tmp_path / "hermes_test"
+        hermes_home.mkdir(exist_ok=True)
+        (hermes_home / "config.yaml").write_text(
+            yaml.safe_dump({"plugins": {"disabled": ["platforms/discord"]}})
+        )
+        bundled = tmp_path / "bundled"
+        plugin_dir = bundled / "platforms" / "discord"
+        plugin_dir.mkdir(parents=True)
+        (plugin_dir / "plugin.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "name": "discord-platform",
+                    "kind": "platform",
+                    "version": "0.1.0",
+                }
+            )
+        )
+        (plugin_dir / "__init__.py").write_text(
+            "def register(ctx):\n"
+            "    raise AssertionError('disabled platform should not load')\n"
+        )
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.setattr("hermes_cli.plugins.get_bundled_plugins_dir", lambda: bundled)
+
+        mgr = PluginManager()
+        mgr.discover_and_load()
+
+        assert "discord-platform" in mgr._plugins
+        entry = mgr._plugins["discord-platform"]
+        assert not entry.enabled
+        assert entry.error == "disabled via config"
+
     def test_plugin_can_register_and_invoke_middleware(self, tmp_path, monkeypatch):
         plugins_dir = tmp_path / "hermes_test" / "plugins"
         _make_plugin_dir(
