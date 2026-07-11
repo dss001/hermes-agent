@@ -39,6 +39,67 @@ class TestUserSystemdPrivateSocketPreflight:
 
 
 class TestSystemdServiceRefresh:
+    def test_system_unit_freshness_is_unknown_for_unreadable_other_user_config(
+        self, tmp_path, monkeypatch
+    ):
+        target_home = tmp_path / "alice-hermes"
+        target_home.mkdir()
+        (target_home / "config.yaml").write_text("agent: {}\n", encoding="utf-8")
+        unit_path = tmp_path / "hermes-gateway.service"
+        unit_path.write_text(
+            "[Service]\nUser=alice\n"
+            f'Environment="HERMES_HOME={target_home}"\n',
+            encoding="utf-8",
+        )
+
+        monkeypatch.setattr(
+            gateway_cli, "get_systemd_unit_path", lambda system=False: unit_path
+        )
+        monkeypatch.setattr(
+            gateway_cli, "_sync_hermes_home_from_systemd_unit", lambda system: None
+        )
+        monkeypatch.setattr(gateway_cli, "_current_username", lambda: "operator")
+        monkeypatch.setattr(gateway_cli.os, "access", lambda path, mode: False)
+        monkeypatch.setattr(
+            gateway_cli,
+            "generate_systemd_unit",
+            lambda **kwargs: pytest.fail("unknown freshness must not generate a replacement"),
+        )
+
+        assert gateway_cli.systemd_unit_freshness(system=True) == "unknown"
+        assert gateway_cli.systemd_unit_is_current(system=True) is False
+        assert gateway_cli.refresh_systemd_unit_if_needed(system=True) is False
+        assert unit_path.read_text(encoding="utf-8").startswith("[Service]")
+
+    def test_system_unit_freshness_remains_stale_when_target_config_is_readable(
+        self, tmp_path, monkeypatch
+    ):
+        target_home = tmp_path / "alice-hermes"
+        target_home.mkdir()
+        (target_home / "config.yaml").write_text("agent: {}\n", encoding="utf-8")
+        unit_path = tmp_path / "hermes-gateway.service"
+        unit_path.write_text(
+            "[Service]\nUser=alice\n"
+            f'Environment="HERMES_HOME={target_home}"\nold=true\n',
+            encoding="utf-8",
+        )
+
+        monkeypatch.setattr(
+            gateway_cli, "get_systemd_unit_path", lambda system=False: unit_path
+        )
+        monkeypatch.setattr(
+            gateway_cli, "_sync_hermes_home_from_systemd_unit", lambda system: None
+        )
+        monkeypatch.setattr(gateway_cli, "_current_username", lambda: "operator")
+        monkeypatch.setattr(gateway_cli.os, "access", lambda path, mode: True)
+        monkeypatch.setattr(
+            gateway_cli,
+            "generate_systemd_unit",
+            lambda system=False, run_as_user=None: "[Service]\nnew=true\n",
+        )
+
+        assert gateway_cli.systemd_unit_freshness(system=True) == "stale"
+
     def test_systemd_install_repairs_outdated_unit_without_force(self, tmp_path, monkeypatch):
         unit_path = tmp_path / "hermes-gateway.service"
         unit_path.write_text("old unit\n", encoding="utf-8")
@@ -1729,7 +1790,9 @@ class TestGatewaySystemServiceRouting:
         monkeypatch.setattr(gateway_cli, "get_systemd_unit_path", lambda system=False: unit)
         monkeypatch.setattr(gateway_cli, "has_conflicting_systemd_units", lambda: False)
         monkeypatch.setattr(gateway_cli, "has_legacy_hermes_units", lambda: False)
-        monkeypatch.setattr(gateway_cli, "systemd_unit_is_current", lambda system=False: True)
+        monkeypatch.setattr(
+            gateway_cli, "systemd_unit_freshness", lambda system=False: "current"
+        )
         monkeypatch.setattr(gateway_cli, "_runtime_health_lines", lambda: ["⚠ Last shutdown reason: Gateway restart requested"])
         monkeypatch.setattr(gateway_cli, "get_systemd_linger_status", lambda: (True, ""))
         monkeypatch.setattr(gateway_cli, "_read_systemd_unit_properties", lambda system=False: {
@@ -1755,6 +1818,58 @@ class TestGatewaySystemServiceRouting:
 
         out = capsys.readouterr().out
         assert "Planned restart is stuck in systemd failed state" in out
+
+    def test_systemd_status_reports_unknown_without_auto_refresh_instruction(
+        self, monkeypatch, capsys
+    ):
+        unit = SimpleNamespace(exists=lambda: True)
+        monkeypatch.setattr(
+            gateway_cli, "_select_systemd_scope", lambda system=False: True
+        )
+        monkeypatch.setattr(
+            gateway_cli, "get_systemd_unit_path", lambda system=False: unit
+        )
+        monkeypatch.setattr(
+            gateway_cli, "has_conflicting_systemd_units", lambda: False
+        )
+        monkeypatch.setattr(gateway_cli, "has_legacy_hermes_units", lambda: False)
+        monkeypatch.setattr(
+            gateway_cli, "systemd_unit_freshness", lambda system=False: "unknown"
+        )
+        monkeypatch.setattr(gateway_cli, "_runtime_health_lines", lambda: [])
+        monkeypatch.setattr(
+            gateway_cli, "get_systemd_linger_status", lambda: (True, "")
+        )
+        monkeypatch.setattr(
+            gateway_cli,
+            "_read_systemd_unit_properties",
+            lambda system=False: {
+                "ActiveState": "active",
+                "SubState": "running",
+                "Result": "success",
+                "ExecMainStatus": "0",
+            },
+        )
+        monkeypatch.setattr(
+            gateway_cli, "_read_systemd_user_from_unit", lambda path: "alice"
+        )
+
+        def fake_run_systemctl(args, **kwargs):
+            if args[0] == "status":
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            if args[0] == "is-active":
+                return SimpleNamespace(returncode=0, stdout="active\n", stderr="")
+            raise AssertionError(f"Unexpected args: {args}")
+
+        monkeypatch.setattr(gateway_cli, "_run_systemctl", fake_run_systemctl)
+
+        gateway_cli.systemd_status(system=True)
+
+        out = capsys.readouterr().out.lower()
+        assert "freshness is unknown" in out
+        assert "outdated" not in out
+        assert "auto-refresh" not in out
+        assert "gateway restart" not in out
 
     def test_gateway_status_dispatches_full_flag(self, monkeypatch):
         user_unit = SimpleNamespace(exists=lambda: True)

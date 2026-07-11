@@ -17,6 +17,7 @@ import textwrap
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 # Ensure /bin and /usr/bin are on PATH so launchctl/systemctl are discoverable
 # when running under UV's bundled Python which ships a minimal PATH (#3849).
@@ -2854,7 +2855,46 @@ def _normalize_launchd_plist_for_comparison(text: str) -> str:
     )
 
 
-def systemd_unit_is_current(system: bool = False) -> bool:
+def _current_username() -> str | None:
+    """Return the effective process username when the platform exposes it."""
+    try:
+        import pwd
+
+        return pwd.getpwuid(os.geteuid()).pw_name
+    except (AttributeError, ImportError, KeyError, OSError):
+        return None
+
+
+def _other_user_system_config_is_unreadable(unit_path: Path) -> bool:
+    """Whether comparison would substitute defaults for protected target config."""
+    target_user = _read_systemd_user_from_unit(unit_path)
+    current_user = _current_username()
+    if not target_user or not current_user or target_user == current_user:
+        return False
+
+    target_home = (_hermes_home_from_systemd_unit_file(system=True) or "").strip()
+    if not target_home:
+        return False
+    config_path = Path(target_home) / "config.yaml"
+    try:
+        if not config_path.exists():
+            return False
+    except OSError:
+        return True
+    return not os.access(config_path, os.R_OK)
+
+
+SystemdUnitFreshness = Literal["current", "stale", "unknown"]
+
+
+def systemd_unit_freshness(system: bool = False) -> SystemdUnitFreshness:
+    """Return ``current``, ``stale``, or ``unknown`` for the installed unit.
+
+    A system unit may belong to a protected service account whose config is
+    intentionally unreadable to the operator running ``status``. Generating an
+    expected unit in that case substitutes defaults for config-derived fields
+    such as ``TimeoutStopSec``. That is not evidence of staleness.
+    """
     # ── HERMES_HOME sync chokepoint ──────────────────────────────────────
     # Every path that compares OR regenerates the unit funnels through here:
     # ``refresh_systemd_unit_if_needed`` gates on this before rewriting, and
@@ -2875,7 +2915,10 @@ def systemd_unit_is_current(system: bool = False) -> bool:
 
     unit_path = get_systemd_unit_path(system=system)
     if not unit_path.exists():
-        return False
+        return "stale"
+
+    if system and _other_user_system_config_is_unreadable(unit_path):
+        return "unknown"
 
     installed = unit_path.read_text(encoding="utf-8")
     expected_user = _read_systemd_user_from_unit(unit_path) if system else None
@@ -2889,7 +2932,12 @@ def systemd_unit_is_current(system: bool = False) -> bool:
     norm_expected = _normalize_service_definition(
         _strip_optional_systemd_directives(expected)
     )
-    return norm_installed == norm_expected
+    return "current" if norm_installed == norm_expected else "stale"
+
+
+def systemd_unit_is_current(system: bool = False) -> bool:
+    """Compatibility predicate for call sites that only need current/not-current."""
+    return systemd_unit_freshness(system=system) == "current"
 
 
 def _temp_home_in_service_definition(definition: str) -> str | None:
@@ -2961,7 +3009,8 @@ def refresh_systemd_unit_if_needed(system: bool = False) -> bool:
     # single HERMES_HOME-sync chokepoint (adopts the unit's pinned home before
     # any compare/regenerate). No separate pre-sync needed here — and the env
     # mutation it performs persists for the regenerate path below.
-    if systemd_unit_is_current(system=system):
+    freshness = systemd_unit_freshness(system=system)
+    if freshness != "stale":
         return False
 
     expected_user = _read_systemd_user_from_unit(unit_path) if system else None
@@ -3404,10 +3453,18 @@ def systemd_status(deep: bool = False, system: bool = False, full: bool = False)
         print_legacy_unit_warning()
         print()
 
-    if not systemd_unit_is_current(system=system):
+    freshness = systemd_unit_freshness(system=system)
+    if freshness == "stale":
         print("⚠ Installed gateway service definition is outdated")
         print(
             f"  Run: {'sudo ' if system else ''}hermes gateway restart{scope_flag}  # auto-refreshes the unit"
+        )
+        print()
+    elif freshness == "unknown":
+        print("⚠ Installed gateway service definition freshness is unknown")
+        print(
+            "  The service runs as another user whose protected config is unreadable; "
+            "no unit rewrite is being recommended."
         )
         print()
 
