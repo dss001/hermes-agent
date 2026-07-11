@@ -5221,12 +5221,14 @@ def _platform_status(platform: dict) -> str:
 
 def _runtime_health_lines() -> list[str]:
     """Summarize the latest persisted gateway runtime health state."""
-    try:
-        from gateway.status import read_runtime_status
-    except Exception:
-        return []
+    from gateway.status import read_runtime_status
 
-    state = read_runtime_status()
+    try:
+        state = read_runtime_status()
+    except OSError:
+        # Runtime health detail is optional. The selected gateway may run as a
+        # different service user whose state file is intentionally unreadable.
+        return []
     if not state:
         return []
 

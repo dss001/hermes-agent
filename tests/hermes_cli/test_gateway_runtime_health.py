@@ -1,3 +1,5 @@
+import pytest
+
 from hermes_cli.gateway import _runtime_health_lines
 
 
@@ -20,6 +22,27 @@ def test_runtime_health_lines_include_fatal_platform_and_startup_reason(monkeypa
 
     assert "⚠ telegram: another poller is active" in lines
     assert "⚠ Last startup issue: telegram conflict" in lines
+
+
+def test_runtime_health_lines_omit_optional_detail_when_state_file_is_unreadable(
+    monkeypatch,
+):
+    def unreadable_state():
+        raise PermissionError("gateway state belongs to the service user")
+
+    monkeypatch.setattr("gateway.status.read_runtime_status", unreadable_state)
+
+    assert _runtime_health_lines() == []
+
+
+def test_runtime_health_lines_do_not_mask_programmer_errors(monkeypatch):
+    def broken_reader():
+        raise ValueError("invalid runtime status implementation")
+
+    monkeypatch.setattr("gateway.status.read_runtime_status", broken_reader)
+
+    with pytest.raises(ValueError, match="invalid runtime status implementation"):
+        _runtime_health_lines()
 
 
 def test_runtime_status_running_pid_validates_live_gateway_record(monkeypatch):
