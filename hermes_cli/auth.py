@@ -892,7 +892,18 @@ def _oauth_trace(event: str, *, sequence_id: Optional[str] = None, **fields: Any
 # =============================================================================
 
 def _auth_file_path() -> Path:
-    path = get_hermes_home() / "auth.json"
+    # System services may need the mutable OAuth store outside a root-owned,
+    # read-only HERMES_HOME. This internal deployment override is intentionally
+    # scoped to the auth store; config, plugins, skills, and persona continue
+    # to resolve from HERMES_HOME and therefore cannot be swapped by the
+    # service identity. User-facing configuration remains config.yaml.
+    override = os.getenv("HERMES_AUTH_STORE_FILE", "").strip()
+    if override:
+        path = Path(override).expanduser()
+        if not path.is_absolute() or path.name in {"", ".", ".."}:
+            raise RuntimeError("HERMES_AUTH_STORE_FILE must be an absolute file path")
+    else:
+        path = get_hermes_home() / "auth.json"
     # Seat belt: if pytest is running and HERMES_HOME resolves to the real
     # user's auth store, refuse rather than silently corrupt it. This catches
     # tests that forgot to monkeypatch HERMES_HOME, tests invoked without the
